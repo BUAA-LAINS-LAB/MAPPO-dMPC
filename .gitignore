@@ -146,7 +146,6 @@ tmp
 plot/
 *.csv
 *.pdf
-*.png
 *.pt
 
 test*.ipynb
