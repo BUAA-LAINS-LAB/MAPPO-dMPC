@@ -25,9 +25,9 @@ Comparison of training efficiency across prediction horizons ($H$):
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | MAPPO-MLP | -- | -- | -- | -- | -- | -- | 17.8h | 9567 | 0.0013 |
 | **MAPPO-dMPC** | **19.7h** | **8370** | **0.0043** | **20.4h** | **8221** | **0.0049** | **21.3h** | **7910** | **0.0061** |
-| Acados | 5d 8.2h | 1379 | 0.0028 | 15d 5.5h | 1242 | 0.0039 | 23d 0h | 876 | 0.0078 |
-| Theseus | 89d 18.7h | 271 | 0.1167 | 108d 16.1h | 202 | 0.1296 | 130d 11.7h | 168 | 0.1447 |
-| MPC.pytorch | 34d 4.5h | 501 | 0.0160 | 164d 8.4h | 104 | 0.0380 | 423d 21.7h | 45 | 0.0780 |
+| MAPPo-Acados | 5d 8.2h | 1379 | 0.0028 | 15d 5.5h | 1242 | 0.0039 | 23d 0h | 876 | 0.0078 |
+| MAPPO-Theseus | 89d 18.7h | 271 | 0.1167 | 108d 16.1h | 202 | 0.1296 | 130d 11.7h | 168 | 0.1447 |
+| MAPPO-MPC.pytorch | 34d 4.5h | 501 | 0.0160 | 164d 8.4h | 104 | 0.0380 | 423d 21.7h | 45 | 0.0780 |
 
 > Note: “Time” denotes projected total training time for $2 \times 10^8$ steps. “Speed” is FPS during training. “Fwd” is forward pass time.
 
