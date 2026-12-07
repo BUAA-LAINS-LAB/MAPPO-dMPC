@@ -229,14 +229,9 @@ class FormationGateTraversal(IsaacEnv):
         self.start_x = cfg.task.start_x  # 起始X位置，现在在X轴负方向
         self.end_x = -cfg.task.start_x   # 终点X位置，在X轴正方向
 
-        # MPC Horizon for observation
-        # 强制使用较大的 horizon 以兼容 mpc_manual (20) 和 mpc_mappo (10)
-        # 或者从 cfg.algo 中读取（如果可用），但这里只能访问 cfg.task
-        # 安全起见，我们使用 20，因为 mpc_manual 使用 20
-        self.mpc_horizon = getattr(cfg.task, 'mpc_horizon', 20)
-        self.mpc_dt = getattr(cfg.task, 'mpc_dt', 0.1) # Assume 0.1s if not specified, should match MPC
-
+        self.mpc_horizon = int(cfg.task.mpc_horizon)
         super().__init__(cfg, headless)
+        self.mpc_dt = self.dt * self.substeps
 
         self.init_rpy_dist = D.Uniform(
             torch.tensor([-0.05, -0.05, 0.], device=self.device) * torch.pi,
@@ -548,6 +543,8 @@ class FormationGateTraversal(IsaacEnv):
             "endpoint_info": UnboundedContinuousTensorSpec((1, endpoint_info_dim)),
             "gate_future_pos": UnboundedContinuousTensorSpec((1, mpc_traj_dim)),
             "formation_future_pos": UnboundedContinuousTensorSpec((1, mpc_traj_dim)),
+            "gate_terminal_ref": UnboundedContinuousTensorSpec((1, 9)),
+            "formation_terminal_ref": UnboundedContinuousTensorSpec((1, 9)),
         }).to(self.device)
         
         observation_central_spec = CompositeSpec({
@@ -658,7 +655,7 @@ class FormationGateTraversal(IsaacEnv):
         pos = formation_centers.unsqueeze(1) + formation_offset
 
 
-        rpy = self.init_rpy_dist.sample((*env_ids.shape, 3, 1))
+        rpy = self.init_rpy_dist.sample((len(env_ids), self.drone.n))
         rot = euler_to_quaternion(rpy)
         
         # 随机朝向（主要是yaw角度）
@@ -1291,54 +1288,35 @@ class FormationGateTraversal(IsaacEnv):
         # Compute formation targets（不包含环境偏移）
         target_formation_global = self.formation.unsqueeze(0).expand(self.num_envs, -1, -1) + formation_center
         
-        # --- New MPC Observation Fields ---
-        # 1. Gate Trajectory Prediction [num_envs, H, 9] (Pos + Vel + Acc)
-        all_gate_traj = self._predict_gate_trajectory(self.mpc_horizon, self.mpc_dt) # [num_envs, gate_count, H, 9]
-        
-        # Select current gate trajectory
-        # current_gates: [num_envs]
-        # We need to handle invalid gates (if any). Assuming valid for now or clamping.
-        valid_gate_idx = self.current_gate_idx.clamp(max=self.gate_count-1)
-        # Gather: [num_envs, H, 9]
-        # expand index to [num_envs, 1, 1, 1] then expand to [num_envs, 1, H, 9]
-        idx_expanded = valid_gate_idx.view(-1, 1, 1, 1).expand(-1, 1, self.mpc_horizon, 9)
-        gate_future_traj = torch.gather(all_gate_traj, 1, idx_expanded).squeeze(1) # [num_envs, H, 9]
-        
-        # 2. Formation Reference Calculation (Laplacian)
-        # self.last_predicted_trajectories: [num_envs, n_drones, H+1, 9] (Pos + Vel + Acc)
-        # Take first H steps (or H+1? usually H steps from t=0 to t=H-1)
-        # Let's use H steps.
-        # 确保 pred_traj_H 的长度足够，如果 last_predicted_trajectories 不够长，则进行填充
-        current_traj_len = self.last_predicted_trajectories.shape[2]
-        if current_traj_len < self.mpc_horizon:
-            # 扩展轨迹：重复最后一点
-            last_point = self.last_predicted_trajectories[..., -1:, :]
-            padding = last_point.expand(-1, -1, self.mpc_horizon - current_traj_len, -1)
-            pred_traj_full = torch.cat([self.last_predicted_trajectories, padding], dim=2)
-            pred_traj_H = pred_traj_full[..., :self.mpc_horizon, :]
-        else:
-            pred_traj_H = self.last_predicted_trajectories[..., :self.mpc_horizon, :] # [num_envs, n_drones, H, 9]
-        
-        # Calculate formation center based on predictions (excluding self for each agent)
-        # pred_centered = pred - formation_offset
-        # formation: [n_drones, 3] -> [1, n_drones, 1, 3]
+        horizon = self.mpc_horizon
+        points = horizon + 1
+        all_gate_traj = self._predict_gate_trajectory(points, self.mpc_dt)
+        valid_gate_idx = self.current_gate_idx.clamp(max=self.gate_count - 1)
+        gate_indices = valid_gate_idx.view(-1, 1, 1, 1).expand(-1, 1, points, 9)
+        gate_future_traj = torch.gather(all_gate_traj, 1, gate_indices).squeeze(1)
+        gate_fut = gate_future_traj[:, :horizon].reshape(self.num_envs, 1, -1)
+
+        # The previous plan's index 1 is the current time. Extend its final segment by one step.
+        previous = self.last_predicted_trajectories
+        if previous.shape[2:] != (points, 9):
+            raise ValueError(f"Expected previous flat state trajectory with {points} points")
+        dt = self.mpc_dt
+        pos, vel, acc = previous[:, :, -1].split(3, dim=-1)
+        jerk = (acc - previous[:, :, -2, 6:9]) / dt
+        terminal_neighbor = torch.cat((
+            pos + dt * vel + (dt ** 2 / 2) * acc + (dt ** 3 / 6) * jerk,
+            vel + dt * acc + (dt ** 2 / 2) * jerk,
+            acc + dt * jerk,
+        ), dim=-1)
+        neighbors = torch.cat((previous[:, :, 1:], terminal_neighbor.unsqueeze(2)), dim=2)
+
         form_offsets = self.formation.view(1, self.drone.n, 1, 3)
-        
-        # Split Pos, Vel, Acc
-        pred_pos_H = pred_traj_H[..., 0:3]
-        pred_vel_H = pred_traj_H[..., 3:6]
-        pred_acc_H = pred_traj_H[..., 6:9]
-        
-        pred_pos_centered = pred_pos_H - form_offsets
-        # Velocity and Acceleration don't need offset subtraction (offset is constant)
-        pred_vel_centered = pred_vel_H 
-        pred_acc_centered = pred_acc_H
-        
-        # Sum over all agents
-        sum_pred_pos_centered = pred_pos_centered.sum(dim=1, keepdim=True) # [num_envs, 1, H, 3]
-        sum_pred_vel_centered = pred_vel_centered.sum(dim=1, keepdim=True) # [num_envs, 1, H, 3]
-        sum_pred_acc_centered = pred_acc_centered.sum(dim=1, keepdim=True) # [num_envs, 1, H, 3]
-        
+        pred_pos, pred_vel, pred_acc = neighbors.split(3, dim=-1)
+        pred_pos_centered = pred_pos - form_offsets
+        sum_pred_pos_centered = pred_pos_centered.sum(dim=1, keepdim=True)
+        sum_pred_vel_centered = pred_vel.sum(dim=1, keepdim=True)
+        sum_pred_acc_centered = pred_acc.sum(dim=1, keepdim=True)
+
         # 3. Neighbor Trajectories
         # Will be handled per agent
         
@@ -1359,6 +1337,7 @@ class FormationGateTraversal(IsaacEnv):
         # New lists
         gate_future_list = []
         formation_future_list = []
+        formation_terminal_list = []
         # neighbor_future_list = []
         
         for i in range(self.drone.n):
@@ -1388,21 +1367,22 @@ class FormationGateTraversal(IsaacEnv):
             # --- New MPC Fields Per Agent ---
             
             # A. Gate Future [num_envs, 1, H*9]
-            gate_fut = gate_future_traj.reshape(self.num_envs, 1, -1)
+
             
             # B. Formation Future [num_envs, 1, H*9]
             # target_i = (sum - pred_centered_i) / (N-1) + form_i
             if self.drone.n > 1:
                 target_form_pos_i = (sum_pred_pos_centered - pred_pos_centered[:, i:i+1]) / (self.drone.n - 1) + form_offsets[:, i:i+1]
-                target_form_vel_i = (sum_pred_vel_centered - pred_vel_centered[:, i:i+1]) / (self.drone.n - 1)
-                target_form_acc_i = (sum_pred_acc_centered - pred_acc_centered[:, i:i+1]) / (self.drone.n - 1)
+                target_form_vel_i = (sum_pred_vel_centered - pred_vel[:, i:i+1]) / (self.drone.n - 1)
+                target_form_acc_i = (sum_pred_acc_centered - pred_acc[:, i:i+1]) / (self.drone.n - 1)
                 
                 target_form_i = torch.cat([target_form_pos_i, target_form_vel_i, target_form_acc_i], dim=-1) # [num_envs, 1, H, 9]
             else:
                 raise NotImplementedError("Formation future calculation for single agent is not supported.")
                 # target_form_i = pred_centered[:, i:i+1] + form_offsets[:, i:i+1] # Fallback for single agent
                 
-            form_fut = target_form_i.reshape(self.num_envs, 1, -1)
+            form_fut = target_form_i[:, :, :horizon].reshape(self.num_envs, 1, -1)
+            formation_terminal_list.append(target_form_i[:, :, -1])
             # print(f"[DEBUG] Agent {i} form_fut shape: {form_fut.shape}")
             
             # print(f"[DEBUG] Agent {i} form_fut shape: {form_fut.shape}, target_form_i shape: {target_form_i.shape}")
@@ -1501,6 +1481,8 @@ class FormationGateTraversal(IsaacEnv):
                     "endpoint_info": endpoint_info_stacked,
                     "gate_future_pos": gate_future_stacked,
                     "formation_future_pos": formation_future_stacked,
+                    "gate_terminal_ref": gate_future_traj[:, None, -1:].expand(-1, self.drone.n, -1, -1),
+                    "formation_terminal_ref": torch.stack(formation_terminal_list, dim=1),
                     # "neighbor_future_pos": neighbor_future_stacked,
                 },
                 "observation_central": obs_central,

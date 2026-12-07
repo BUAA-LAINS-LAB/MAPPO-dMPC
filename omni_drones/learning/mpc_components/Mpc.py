@@ -271,7 +271,7 @@ class QuadrotorMpcFunction(Function):
 class MpcModule(nn.Module):
 
 
-    def __init__(self, T, dt, mpc_x_dim, action_dim, num_gates=1, solver_type="flatmpc", device="cpu", gz=9.81, mass=0.716, codegen_suffix: Optional[str]=None, use_spd_weights: bool = True):
+    def __init__(self, T, dt, mpc_x_dim, action_dim, num_gates=1, solver_type="flatmpc", device="cpu", gz=9.81, mass=0.716, codegen_suffix: Optional[str]=None, use_spd_weights: bool = True, horizon: Optional[int] = None, lqt_feedforward: bool = True):
         """
         初始化MPC模块，支持基于高阶决策变量的Policy Search for MPC
         
@@ -303,7 +303,7 @@ class MpcModule(nn.Module):
         # 时间常数
         self.T = T
         self.dt = dt
-        self.N = int(self.T/self.dt)
+        self.N = round(self.T / self.dt) if horizon is None else horizon
 
         # 物理参数
         self.gz = gz
@@ -320,6 +320,7 @@ class MpcModule(nn.Module):
         self.thrust_max = 0.4723515
 
         
+        self.lqt_feedforward = lqt_feedforward
         self.flat_solver = FlatnessMPCSolver(
             H=self.N,
             dt=self.dt,
@@ -331,6 +332,7 @@ class MpcModule(nn.Module):
             w_max_xy=self.w_max_xy,
             w_max_yaw=self.w_max_yaw,
             use_spd_weights=use_spd_weights,
+            lqt_feedforward=lqt_feedforward,
         )
     
     def clear_solver_cache(self):
@@ -448,29 +450,19 @@ class MpcModule(nn.Module):
         if self.flat_solver is None:
             raise RuntimeError("Flatness solver is not initialized")
 
-        # Extract trajectories if available
-        gate_traj = None
-        formation_traj = None
+        if not isinstance(obs_full, (TensorDict, dict)):
+            raise ValueError("Flatness MPC requires structured gate and formation observations")
 
-        if isinstance(obs_full, TensorDict) or isinstance(obs_full, dict):
-            if "gate_future_pos" in obs_full.keys():
-                # [B, 1, H*9] or [B, H*9] -> [B, H, 9]
-                gate_traj = obs_full["gate_future_pos"]
-                if gate_traj.dim() == 3 and gate_traj.shape[1] == 1:
-                    gate_traj = gate_traj.squeeze(1)
-                if gate_traj.dim() == 2:
-                    gate_traj = gate_traj.reshape(gate_traj.shape[0], -1, 9)
-            else:
-                raise ValueError("obs_full must contain 'gate_future_pos' for Flatness MPC")
-            if "formation_future_pos" in obs_full.keys():
-                # [B, 1, H*9] or [B, H*9] -> [B, H, 9]
-                formation_traj = obs_full["formation_future_pos"]
-                if formation_traj.dim() == 3 and formation_traj.shape[1] == 1:
-                    formation_traj = formation_traj.squeeze(1)
-                if formation_traj.dim() == 2:
-                    formation_traj = formation_traj.reshape(formation_traj.shape[0], -1, 9)
-            else:
-                raise ValueError("obs_full must contain 'formation_future_pos' for Flatness MPC")
+        def reference(name):
+            values = obs_full[f"{name}_future_pos"]
+            trajectory = values.reshape(values.shape[0], self.N, 9)
+            if self.lqt_feedforward:
+                terminal = obs_full[f"{name}_terminal_ref"].reshape(values.shape[0], 1, 9)
+                trajectory = torch.cat((trajectory, terminal), dim=1)
+            return trajectory
+
+        gate_traj = reference("gate")
+        formation_traj = reference("formation")
         opt_u, x_pred = self.flat_solver.solve(
             quad_s0,
             Q_q_batch,
@@ -807,7 +799,7 @@ class MPC(nn.Module):
     
     支持方案一：SPD流形权重学习
     """
-    def __init__(self, T, dt, mpc_x_dim, action_dim, num_gates=1, solver_type="flatmpc", device="cpu", codegen_suffix: Optional[str]=None, use_spd_weights: bool = True):
+    def __init__(self, T, dt, mpc_x_dim, action_dim, num_gates=1, solver_type="flatmpc", device="cpu", codegen_suffix: Optional[str]=None, use_spd_weights: bool = True, horizon: Optional[int] = None, lqt_feedforward: bool = True):
         """
         Nonlinear MPC for quadrotor control with Policy Search for MPC
         
@@ -829,6 +821,8 @@ class MPC(nn.Module):
             mass=0.028,
             codegen_suffix=codegen_suffix,
             use_spd_weights=use_spd_weights,
+            horizon=horizon,
+            lqt_feedforward=lqt_feedforward,
         )
         
 

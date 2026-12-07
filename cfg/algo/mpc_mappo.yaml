@@ -32,8 +32,7 @@ critic_input: obs # `obs` or `state`
 
 
 mpc_solver_type: "flatmpc"  # Only supported option in this slimmed project
-# Prediction horizon
-mpc_horizon: 10
+lqt_feedforward: true
 
 actor:
   lr: 0.0005

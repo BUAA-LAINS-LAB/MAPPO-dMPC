@@ -57,6 +57,9 @@ def make_mlp(num_units: Sequence[int,], activation=nn.LeakyReLU):
         layers.append(nn.LayerNorm(n))
     return nn.Sequential(*layers)
 
+MPC_TERMINAL_KEYS = {"gate_terminal_ref", "formation_terminal_ref"}
+
+
 class MPCACTLayer(nn.Module):
     """
     MPC-MAPPO算法实现，基于Policy Search for Model Predictive Control论文
@@ -129,7 +132,8 @@ class MPCACTLayer(nn.Module):
         
         # 初始化MPC求解器
         self.mpc = MPC(
-            T=mpc_horizon * mpc_dt, 
+            T=mpc_horizon * mpc_dt,
+            horizon=mpc_horizon,
             dt=mpc_dt, 
             mpc_x_dim=13,  # 状态维度：pos(3) + quat(4) + vel(3) + acc(3)
             action_dim=action_dim, 
@@ -287,7 +291,7 @@ class MPCACTLayer(nn.Module):
         flat_parts = []
         
         # 按字典顺序处理键，确保一致性
-        for key in sorted(observation.keys()):
+        for key in sorted(k for k in observation.keys() if k not in MPC_TERMINAL_KEYS):
             val = observation[key]
             
             # 展平除第一维（batch）外的所有维度
@@ -707,6 +711,7 @@ class MPCMAPPO():
             mpc_horizon=getattr(self.cfg, 'mpc_horizon', 5),
             mpc_dt=getattr(self.cfg, 'mpc_dt', 0.016),
             mpc_solver_type=getattr(self.cfg, 'mpc_solver_type', 'flatmpc'),
+            lqt_feedforward=getattr(self.cfg, 'lqt_feedforward', True),
             device=self.device
         )
 
@@ -1073,7 +1078,7 @@ class MPCMAPPO():
                 obs_spec = self.observation_spec[("agents", "observation")]
                 if isinstance(obs_spec, CompositeSpec):
                     obs_dim = 0
-                    for key in obs_spec.keys():
+                    for key in set(obs_spec.keys()) - MPC_TERMINAL_KEYS:
                         spec = obs_spec[key]
                         if hasattr(spec, 'shape'):
                             obs_dim += spec.shape.numel() // spec.shape[0] if len(spec.shape) > 1 else spec.shape[-1]
