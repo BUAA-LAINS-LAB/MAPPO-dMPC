@@ -47,6 +47,7 @@ def main(cfg):
     print("Cfgs:",OmegaConf.to_yaml(cfg, resolve=True))
     print("-------------------------------")
 
+    run = init_wandb(cfg)
     simulation_app = init_simulation_app(cfg)
 
     from omni_drones.envs.isaac_env import IsaacEnv
@@ -63,7 +64,11 @@ def main(cfg):
     cfg.algo.num_envs = getattr(base_env, "num_envs", 1)
     cfg.algo.mpc_dt = base_env.mpc_dt
     cfg.algo.mpc_horizon = base_env.mpc_horizon
-    run = init_wandb(cfg)
+    run.config.update({
+        "algo.num_envs": cfg.algo.num_envs,
+        "algo.mpc_dt": cfg.algo.mpc_dt,
+        "algo.mpc_horizon": cfg.algo.mpc_horizon,
+    }, allow_val_change=True)
     run.summary["training_phase"] = "running"
     setproctitle(run.name)
     print(OmegaConf.to_yaml(cfg))
