@@ -1,47 +1,44 @@
 name: mpc_mappo
 
-# Standard MAPPO parameters adapted for MPC integration
+# MAPPO hyperparameters for differentiable affine LQT integration
 train_every: 64
 num_minibatches: 16
-ppo_epochs: 1
+ppo_epochs: 4
 clip_param: 0.3
 entropy_coef: 0.01
 policy_loss_weight: 1.0
 value_loss_weight: 1.0
-aux_loss_weight: 0.001
+aux_loss_weight: 0.0
 gae_lambda: 0.95
 gamma: 0.995
 max_grad_norm: 0.5
 normalize_advantages: True
 
-# === 新增改进方案配置 ===
-# 方案一：SPD流形结构化权重学习
-use_spd_weights: true  # 是否使用SPD Q矩阵（非对角）
-spd_regularization_weight: 0.01  # SPD正则化权重
+# Cholesky-parameterized SPD state-cost weighting
+use_spd_weights: true  # false selects diagonal positive-definite costs (w/o SPD)
+spd_regularization_weight: 0.01
 
-# 方案二：轨迹条件Critic (TCC)
-use_trajectory_conditioned_critic: false  # 是否使用轨迹条件Critic
-
-# 方案三：哈密顿一致性约束 (HJB Loss)
-hjb_loss_weight: 0.00  # HJB一致性Loss权重
+# Optional auxiliary modules (disabled in the reported configuration)
+use_trajectory_conditioned_critic: false
+hjb_loss_weight: 0.00
 
 reward_weights: null # null means all 1.0
 share_actor: false
 critic_input: obs # `obs` or `state`
 
-
-
-mpc_solver_type: "flatmpc"  # Only supported option in this slimmed project
-# Prediction horizon
-mpc_horizon: 10
+mpc_solver_type: "flatmpc"  # Analytical flatness-based affine LQT solver
+lqt_feedforward: true
+# Set true to sample 57-D cost parameters without LQT backpropagation (No-LQR-Grad ablation)
+sample_mpc_parameters: false
+mpc_parameter_std: 0.1
 
 actor:
   lr: 0.0005
   lr_scheduler:
   lr_scheduler_kwargs:
 
-  # mlp architecture
-  hidden_units: [256, 128, 128]
+  # MLP architecture implemented in omni_drones/learning/mpc_mappo.py
+  hidden_units: [512, 1024, 512, 256]
   layer_norm: true
 
   weight_decay: 0.0
@@ -62,8 +59,8 @@ critic:
   lr_scheduler:
   lr_scheduler_kwargs:
 
-  # mlp architecture
-  hidden_units: [256, 128, 128]
+  # MLP architecture implemented in omni_drones/learning/mpc_mappo.py
+  hidden_units: [512, 1024, 512, 256, 128, 64]
   layer_norm: true
 
   weight_decay: 0.0

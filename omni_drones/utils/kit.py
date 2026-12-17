@@ -5,6 +5,7 @@
 
 import contextlib
 import math
+import os
 from typing import Optional, Sequence
 
 import carb
@@ -50,9 +51,8 @@ def create_ground_plane(
         light_radius: The radius of the light source. Defaults to 50.0.
     """
     # Retrieve path to the plane
-    if "usd_path" in kwargs:
-        usd_path = kwargs["usd_path"]
-    else:
+    usd_path = kwargs.get("usd_path", os.environ.get("OMNIDRONES_GROUND_PLANE_USD"))
+    if usd_path is None:
         # get path to the nucleus server
         # assets_root_path = nucleus_utils.get_assets_root_path()
         assets_root_path = "http://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/4.1"

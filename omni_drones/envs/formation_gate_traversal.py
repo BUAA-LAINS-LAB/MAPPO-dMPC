@@ -23,6 +23,7 @@
 
 import omni_drones.utils.kit as kit_utils
 import omni_drones.utils.scene as scene_utils
+from omegaconf import ListConfig, OmegaConf
 import torch
 import torch.distributions as D
 from torch.func import vmap
@@ -158,6 +159,7 @@ class FormationGateTraversal(IsaacEnv):
         self.safe_distance = cfg.task.safe_distance
         self.formation_tolerance = cfg.task.formation_tolerance
         self.gate_count = cfg.task.gate_count
+        self.strict_gate_crossing = cfg.task.get("strict_gate_crossing", False)
         self.gate_spacing = cfg.task.gate_spacing
         # Support both old and new gate size parameters
         if hasattr(cfg.task, 'gate_width') and hasattr(cfg.task, 'gate_height'):
@@ -221,6 +223,19 @@ class FormationGateTraversal(IsaacEnv):
         self.reward_throttle_smoothness_weight = getattr(cfg.task, 'reward_throttle_smoothness_weight', 2.0)
         self.reward_spin_weight = getattr(cfg.task, 'spin_reward_coeff', 1.0)
         self.heading_reward_weight = getattr(cfg.task, 'heading_reward_weight', 1.0)
+        self.thrust_limit_penalty_weight = float(
+            getattr(cfg.task, 'thrust_limit_penalty_weight', 60.0)
+        )
+        self.rate_limit_penalty_weight = float(
+            getattr(cfg.task, 'rate_limit_penalty_weight', 40.0)
+        )
+        self.actuator_limit_penalty_enabled = bool(
+            getattr(cfg.task, 'actuator_limit_penalty_enabled', False)
+        )
+        self.thrust_min = float(getattr(cfg.task, 'actuator_thrust_min', 0.0))
+        self.thrust_max = float(getattr(cfg.task, 'actuator_thrust_max', 0.4723515))
+        self.rate_limit_xy = float(getattr(cfg.task, 'actuator_rate_limit_xy', 10.0))
+        self.rate_limit_yaw = float(getattr(cfg.task, 'actuator_rate_limit_yaw', 6.0))
         
         # Formation scale parameter for adjusting tightness
         self.formation_scale = getattr(cfg.task, 'formation_scale', 1.0)
@@ -229,14 +244,9 @@ class FormationGateTraversal(IsaacEnv):
         self.start_x = cfg.task.start_x  # 起始X位置，现在在X轴负方向
         self.end_x = -cfg.task.start_x   # 终点X位置，在X轴正方向
 
-        # MPC Horizon for observation
-        # 强制使用较大的 horizon 以兼容 mpc_manual (20) 和 mpc_mappo (10)
-        # 或者从 cfg.algo 中读取（如果可用），但这里只能访问 cfg.task
-        # 安全起见，我们使用 20，因为 mpc_manual 使用 20
-        self.mpc_horizon = getattr(cfg.task, 'mpc_horizon', 20)
-        self.mpc_dt = getattr(cfg.task, 'mpc_dt', 0.1) # Assume 0.1s if not specified, should match MPC
-
+        self.mpc_horizon = int(cfg.task.mpc_horizon)
         super().__init__(cfg, headless)
+        self.mpc_dt = self.dt * self.substeps
 
         self.init_rpy_dist = D.Uniform(
             torch.tensor([-0.05, -0.05, 0.], device=self.device) * torch.pi,
@@ -308,6 +318,8 @@ class FormationGateTraversal(IsaacEnv):
         # 摆动门状态跟踪张量
         # 门的摆动状态：[theta, dot_theta] - 角度和角速度
         self.gate_pendulum_state = torch.zeros(self.num_envs, self.gate_count, 2, device=self.device)  # [环境数, 门数, [theta, dot_theta]]
+        if self.strict_gate_crossing:
+            self.previous_gate_angles = self.gate_pendulum_state[..., 0].clone()
         
         # 门的固定支点位置（pivot point）- 门的摆动中心
         self.gate_pivot_points = torch.zeros(self.num_envs, self.gate_count, 3, device=self.device)   # [环境数, 门数, XYZ坐标]
@@ -356,6 +368,7 @@ class FormationGateTraversal(IsaacEnv):
         # 动作追踪变量（参考 FormationUnified）
         self.prev_actions = torch.zeros(self.num_envs, self.drone.n, 4, device=self.device)
         self.current_actions = torch.zeros(self.num_envs, self.drone.n, 4, device=self.device)
+        self.raw_actions = torch.zeros_like(self.current_actions)
         
         self.gate_traversal_times = torch.zeros(self.num_envs, device=self.device)
         self.path_lengths = torch.zeros(self.num_envs, device=self.device)
@@ -484,6 +497,8 @@ class FormationGateTraversal(IsaacEnv):
 
         # Set up formation
         formation = self.cfg.task.formation
+        if isinstance(formation, ListConfig):
+            formation = OmegaConf.to_container(formation, resolve=True)
         if isinstance(formation, str):
             self.formation = torch.as_tensor(
                 FORMATIONS[formation], device=self.device
@@ -548,6 +563,8 @@ class FormationGateTraversal(IsaacEnv):
             "endpoint_info": UnboundedContinuousTensorSpec((1, endpoint_info_dim)),
             "gate_future_pos": UnboundedContinuousTensorSpec((1, mpc_traj_dim)),
             "formation_future_pos": UnboundedContinuousTensorSpec((1, mpc_traj_dim)),
+            "gate_terminal_ref": UnboundedContinuousTensorSpec((1, 9)),
+            "formation_terminal_ref": UnboundedContinuousTensorSpec((1, 9)),
         }).to(self.device)
         
         observation_central_spec = CompositeSpec({
@@ -611,6 +628,7 @@ class FormationGateTraversal(IsaacEnv):
             "reward_throttle_smoothness": UnboundedContinuousTensorSpec(1),
             "reward_action_smoothness": UnboundedContinuousTensorSpec(1),
             "reward_spin": UnboundedContinuousTensorSpec(1),
+            "reward_actuator_limit": UnboundedContinuousTensorSpec(1),
             
             # Formation reward components
             "reward_formation": UnboundedContinuousTensorSpec(1),
@@ -629,6 +647,9 @@ class FormationGateTraversal(IsaacEnv):
             "reward_collision_penalty": UnboundedContinuousTensorSpec(1),
             
         }).expand(self.num_envs).to(self.device)
+        if self.strict_gate_crossing:
+            for name in ("gates_cleared", "success", "gate_bypass"):
+                stats_spec[name] = UnboundedContinuousTensorSpec(1).expand(self.num_envs, 1).to(self.device)
         self.observation_spec["stats"] = stats_spec
         self.stats = stats_spec.zero()
 
@@ -658,7 +679,7 @@ class FormationGateTraversal(IsaacEnv):
         pos = formation_centers.unsqueeze(1) + formation_offset
 
 
-        rpy = self.init_rpy_dist.sample((*env_ids.shape, 3, 1))
+        rpy = self.init_rpy_dist.sample((len(env_ids), self.drone.n))
         rot = euler_to_quaternion(rpy)
         
         # 随机朝向（主要是yaw角度）
@@ -732,6 +753,10 @@ class FormationGateTraversal(IsaacEnv):
         
         # Reset gate dynamics
         self._reset_gate_dynamics(env_ids)
+        if self.strict_gate_crossing:
+            self.previous_gate_angles[env_ids] = self.gate_pendulum_state[env_ids, :, 0]
+            for name in ("gates_cleared", "success", "gate_bypass"):
+                self.stats[name][env_ids] = 0
         
         # Reset reward tracking
         self.last_formation_error[env_ids] = 0
@@ -774,6 +799,7 @@ class FormationGateTraversal(IsaacEnv):
         self.stats["reward_throttle_smoothness"][env_ids] = 0
         self.stats["reward_action_smoothness"][env_ids] = 0
         self.stats["reward_spin"][env_ids] = 0
+        self.stats["reward_actuator_limit"][env_ids] = 0
 
         # Gate traversal reward components
         self.stats["reward_gate_progress"][env_ids] = 0
@@ -798,6 +824,8 @@ class FormationGateTraversal(IsaacEnv):
         current_drone_pos, _ = self.drone.get_world_poses()
         self.prev_drone_positions[env_ids] = current_drone_pos[env_ids]
         self.prev_actions[env_ids] = 0
+        self.current_actions[env_ids] = 0
+        self.raw_actions[env_ids] = 0
         self.gate_traversal_times[env_ids] = 0
         self.energy_consumption[env_ids] = 0
         self.near_collision_counter[env_ids] = 0
@@ -926,6 +954,14 @@ class FormationGateTraversal(IsaacEnv):
     def _pre_sim_step(self, tensordict: TensorDictBase):
         # time.sleep(0.1)
         actions = tensordict[("agents", "action")]
+
+        if isinstance(self.controller, RateController):
+            # Keep the sampled action in the TensorDict for PPO's log probability.
+            self.raw_actions.copy_(actions.detach())
+            actions = actions.clone()
+            actions[..., 0].clamp_(self.thrust_min, self.thrust_max)
+            actions[..., 1:3].clamp_(-self.rate_limit_xy, self.rate_limit_xy)
+            actions[..., 3].clamp_(-self.rate_limit_yaw, self.rate_limit_yaw)
         
         # Extract predicted trajectory if available
         # Expected shape: [num_envs, num_drones, H+1, 3] or similar
@@ -998,16 +1034,8 @@ class FormationGateTraversal(IsaacEnv):
                 target_pitch=target_pitch
             )
         elif isinstance(self.controller, RateController):
-            # For rate controller: actions are [rate_x, rate_y, rate_z, thrust]
-            # target_rate = actions[..., :3] * torch.pi  # Scale to radians
-            # target_thrust = ((actions[..., 3:4] + 1) / 2).clip(0.) * self.controller.max_thrusts.sum(-1)
-            # if action is out by mpc, then use the action directly
-            # print("action is:", actions)
-            target_rate = actions[..., 1:]
             target_thrust = actions[..., 0]
-
-            # print("target_rate:", target_rate)
-            # print("target_thrust:", target_thrust)
+            target_rate = actions[..., 1:]
             
             # 根据仿真模式调用不同的方法
             if self.drone.sim_mode == "kinematic":
@@ -1046,6 +1074,8 @@ class FormationGateTraversal(IsaacEnv):
         sub_dt = dt / M  # 子步骤时间间隔
         
         current_state = self.gate_pendulum_state.clone()  # [num_envs, gate_count, 2]
+        if self.strict_gate_crossing:
+            self.previous_gate_angles.copy_(current_state[..., 0])
         
         for _ in range(M):
             # RK4积分的四个步骤
@@ -1291,54 +1321,35 @@ class FormationGateTraversal(IsaacEnv):
         # Compute formation targets（不包含环境偏移）
         target_formation_global = self.formation.unsqueeze(0).expand(self.num_envs, -1, -1) + formation_center
         
-        # --- New MPC Observation Fields ---
-        # 1. Gate Trajectory Prediction [num_envs, H, 9] (Pos + Vel + Acc)
-        all_gate_traj = self._predict_gate_trajectory(self.mpc_horizon, self.mpc_dt) # [num_envs, gate_count, H, 9]
-        
-        # Select current gate trajectory
-        # current_gates: [num_envs]
-        # We need to handle invalid gates (if any). Assuming valid for now or clamping.
-        valid_gate_idx = self.current_gate_idx.clamp(max=self.gate_count-1)
-        # Gather: [num_envs, H, 9]
-        # expand index to [num_envs, 1, 1, 1] then expand to [num_envs, 1, H, 9]
-        idx_expanded = valid_gate_idx.view(-1, 1, 1, 1).expand(-1, 1, self.mpc_horizon, 9)
-        gate_future_traj = torch.gather(all_gate_traj, 1, idx_expanded).squeeze(1) # [num_envs, H, 9]
-        
-        # 2. Formation Reference Calculation (Laplacian)
-        # self.last_predicted_trajectories: [num_envs, n_drones, H+1, 9] (Pos + Vel + Acc)
-        # Take first H steps (or H+1? usually H steps from t=0 to t=H-1)
-        # Let's use H steps.
-        # 确保 pred_traj_H 的长度足够，如果 last_predicted_trajectories 不够长，则进行填充
-        current_traj_len = self.last_predicted_trajectories.shape[2]
-        if current_traj_len < self.mpc_horizon:
-            # 扩展轨迹：重复最后一点
-            last_point = self.last_predicted_trajectories[..., -1:, :]
-            padding = last_point.expand(-1, -1, self.mpc_horizon - current_traj_len, -1)
-            pred_traj_full = torch.cat([self.last_predicted_trajectories, padding], dim=2)
-            pred_traj_H = pred_traj_full[..., :self.mpc_horizon, :]
-        else:
-            pred_traj_H = self.last_predicted_trajectories[..., :self.mpc_horizon, :] # [num_envs, n_drones, H, 9]
-        
-        # Calculate formation center based on predictions (excluding self for each agent)
-        # pred_centered = pred - formation_offset
-        # formation: [n_drones, 3] -> [1, n_drones, 1, 3]
+        horizon = self.mpc_horizon
+        points = horizon + 1
+        all_gate_traj = self._predict_gate_trajectory(points, self.mpc_dt)
+        valid_gate_idx = self.current_gate_idx.clamp(max=self.gate_count - 1)
+        gate_indices = valid_gate_idx.view(-1, 1, 1, 1).expand(-1, 1, points, 9)
+        gate_future_traj = torch.gather(all_gate_traj, 1, gate_indices).squeeze(1)
+        gate_fut = gate_future_traj[:, :horizon].reshape(self.num_envs, 1, -1)
+
+        # The previous plan's index 1 is the current time. Extend its final segment by one step.
+        previous = self.last_predicted_trajectories
+        if previous.shape[2:] != (points, 9):
+            raise ValueError(f"Expected previous flat state trajectory with {points} points")
+        dt = self.mpc_dt
+        pos, vel, acc = previous[:, :, -1].split(3, dim=-1)
+        jerk = (acc - previous[:, :, -2, 6:9]) / dt
+        terminal_neighbor = torch.cat((
+            pos + dt * vel + (dt ** 2 / 2) * acc + (dt ** 3 / 6) * jerk,
+            vel + dt * acc + (dt ** 2 / 2) * jerk,
+            acc + dt * jerk,
+        ), dim=-1)
+        neighbors = torch.cat((previous[:, :, 1:], terminal_neighbor.unsqueeze(2)), dim=2)
+
         form_offsets = self.formation.view(1, self.drone.n, 1, 3)
-        
-        # Split Pos, Vel, Acc
-        pred_pos_H = pred_traj_H[..., 0:3]
-        pred_vel_H = pred_traj_H[..., 3:6]
-        pred_acc_H = pred_traj_H[..., 6:9]
-        
-        pred_pos_centered = pred_pos_H - form_offsets
-        # Velocity and Acceleration don't need offset subtraction (offset is constant)
-        pred_vel_centered = pred_vel_H 
-        pred_acc_centered = pred_acc_H
-        
-        # Sum over all agents
-        sum_pred_pos_centered = pred_pos_centered.sum(dim=1, keepdim=True) # [num_envs, 1, H, 3]
-        sum_pred_vel_centered = pred_vel_centered.sum(dim=1, keepdim=True) # [num_envs, 1, H, 3]
-        sum_pred_acc_centered = pred_acc_centered.sum(dim=1, keepdim=True) # [num_envs, 1, H, 3]
-        
+        pred_pos, pred_vel, pred_acc = neighbors.split(3, dim=-1)
+        pred_pos_centered = pred_pos - form_offsets
+        sum_pred_pos_centered = pred_pos_centered.sum(dim=1, keepdim=True)
+        sum_pred_vel_centered = pred_vel.sum(dim=1, keepdim=True)
+        sum_pred_acc_centered = pred_acc.sum(dim=1, keepdim=True)
+
         # 3. Neighbor Trajectories
         # Will be handled per agent
         
@@ -1359,6 +1370,7 @@ class FormationGateTraversal(IsaacEnv):
         # New lists
         gate_future_list = []
         formation_future_list = []
+        formation_terminal_list = []
         # neighbor_future_list = []
         
         for i in range(self.drone.n):
@@ -1388,21 +1400,22 @@ class FormationGateTraversal(IsaacEnv):
             # --- New MPC Fields Per Agent ---
             
             # A. Gate Future [num_envs, 1, H*9]
-            gate_fut = gate_future_traj.reshape(self.num_envs, 1, -1)
+
             
             # B. Formation Future [num_envs, 1, H*9]
             # target_i = (sum - pred_centered_i) / (N-1) + form_i
             if self.drone.n > 1:
                 target_form_pos_i = (sum_pred_pos_centered - pred_pos_centered[:, i:i+1]) / (self.drone.n - 1) + form_offsets[:, i:i+1]
-                target_form_vel_i = (sum_pred_vel_centered - pred_vel_centered[:, i:i+1]) / (self.drone.n - 1)
-                target_form_acc_i = (sum_pred_acc_centered - pred_acc_centered[:, i:i+1]) / (self.drone.n - 1)
+                target_form_vel_i = (sum_pred_vel_centered - pred_vel[:, i:i+1]) / (self.drone.n - 1)
+                target_form_acc_i = (sum_pred_acc_centered - pred_acc[:, i:i+1]) / (self.drone.n - 1)
                 
                 target_form_i = torch.cat([target_form_pos_i, target_form_vel_i, target_form_acc_i], dim=-1) # [num_envs, 1, H, 9]
             else:
                 raise NotImplementedError("Formation future calculation for single agent is not supported.")
                 # target_form_i = pred_centered[:, i:i+1] + form_offsets[:, i:i+1] # Fallback for single agent
                 
-            form_fut = target_form_i.reshape(self.num_envs, 1, -1)
+            form_fut = target_form_i[:, :, :horizon].reshape(self.num_envs, 1, -1)
+            formation_terminal_list.append(target_form_i[:, :, -1])
             # print(f"[DEBUG] Agent {i} form_fut shape: {form_fut.shape}")
             
             # print(f"[DEBUG] Agent {i} form_fut shape: {form_fut.shape}, target_form_i shape: {target_form_i.shape}")
@@ -1486,14 +1499,14 @@ class FormationGateTraversal(IsaacEnv):
             "drones": drone_state,  # 已经是不含环境偏移的坐标
             "gates": all_gate_info,  # 已经是不含环境偏移的坐标
             "formation": target_formation_global,  # 已经是不含环境偏移的坐标
-            "gate_future": gate_future_stacked.mean(dim=1, keepdim=True),
-            "formation_future": formation_future_stacked.mean(dim=1, keepdim=True),
-            "endpoint": endpoint_info_stacked.mean(dim=1, keepdim=True), # 终点信息
+            "gate_future": gate_future_stacked.mean(dim=1),
+            "formation_future": formation_future_stacked.mean(dim=1),
+            "endpoint": endpoint_info_stacked.mean(dim=1),
         }
         
         return TensorDict({
             "agents": {
-                "observation": {
+                "observation": TensorDict({
                     "obs_self": obs_self_stacked,
                     "obs_others": obs_others_stacked,
                     "gate_info": gate_info_stacked,
@@ -1501,12 +1514,36 @@ class FormationGateTraversal(IsaacEnv):
                     "endpoint_info": endpoint_info_stacked,
                     "gate_future_pos": gate_future_stacked,
                     "formation_future_pos": formation_future_stacked,
+                    "gate_terminal_ref": gate_future_traj[:, None, -1:].expand(-1, self.drone.n, -1, -1),
+                    "formation_terminal_ref": torch.stack(formation_terminal_list, dim=1),
                     # "neighbor_future_pos": neighbor_future_stacked,
-                },
+                }, batch_size=(self.num_envs, self.drone.n)),
                 "observation_central": obs_central,
             },
             "stats": self.stats.clone(),
         }, batch_size=self.batch_size)
+
+    def _check_gate_crossing(self, env_ids, gate_ids, current_positions):
+        """Check the forward plane crossing against the rotating gate opening."""
+        previous_positions = self.prev_drone_positions[env_ids]
+        pivots = self.gate_pivot_points[env_ids, gate_ids]
+        previous_x = previous_positions[..., 0]
+        current_x = current_positions[..., 0]
+        gate_x = pivots[:, None, 0]
+        crossed_plane = (previous_x <= gate_x) & (current_x > gate_x)
+        fraction = ((gate_x - previous_x) / (current_x - previous_x).clamp_min(1e-8)).clamp(0, 1)
+        crossing_positions = torch.lerp(previous_positions, current_positions, fraction.unsqueeze(-1))
+        previous_angles = self.previous_gate_angles[env_ids, gate_ids].unsqueeze(-1)
+        current_angles = self.gate_pendulum_state[env_ids, gate_ids, 0].unsqueeze(-1)
+        angles = torch.lerp(previous_angles, current_angles, fraction)
+        centers = self._get_gate_position_from_pendulum(
+            pivots.unsqueeze(1).expand_as(crossing_positions), angles
+        )
+        relative = crossing_positions - centers
+        local_y = angles.cos() * relative[..., 1] + angles.sin() * relative[..., 2]
+        local_z = -angles.sin() * relative[..., 1] + angles.cos() * relative[..., 2]
+        inside = (local_y.abs() < self.gate_width / 2) & (local_z.abs() < self.gate_height / 2)
+        return crossed_plane, inside
 
     def _compute_reward_and_done(self):
         drone_pos, drone_rot = self.drone.get_world_poses()
@@ -1625,6 +1662,37 @@ class FormationGateTraversal(IsaacEnv):
         y_spin = torch.abs(drone_vel[..., -1])  # [num_envs, n_drones] - yaw rate
         reward_spin = torch.clip(1.5 - y_spin, min=0).mean(dim=-1)  # [num_envs]
         reward_spin = reward_spin * self.reward_spin_weight
+
+        if (
+            self.actuator_limit_penalty_enabled
+            and isinstance(self.controller, RateController)
+        ):
+            raw_thrust = self.raw_actions[..., 0]
+            raw_rate = self.raw_actions[..., 1:4]
+
+            thrust_violation = (
+                torch.relu(raw_thrust - self.thrust_max)
+                + torch.relu(self.thrust_min - raw_thrust)
+            ) / (self.thrust_max - self.thrust_min)
+            rate_xy_violation = (
+                torch.relu(raw_rate[..., 0].abs() - self.rate_limit_xy)
+                + torch.relu(raw_rate[..., 1].abs() - self.rate_limit_xy)
+            ) / (2.0 * self.rate_limit_xy)
+            rate_yaw_violation = (
+                torch.relu(raw_rate[..., 2].abs() - self.rate_limit_yaw)
+                / self.rate_limit_yaw
+            )
+
+            # Keep the penalty sensitive to large violations without linear growth.
+            reward_actuator_limit = -(
+                self.thrust_limit_penalty_weight * torch.log1p(thrust_violation).mean(dim=-1)
+                + self.rate_limit_penalty_weight
+                * (torch.log1p(rate_xy_violation) + torch.log1p(rate_yaw_violation)).mean(dim=-1)
+            )
+        else:
+            reward_actuator_limit = torch.zeros(
+                self.num_envs, device=self.device, dtype=drone_pos.dtype
+            )
         
         # 2. Formation Maintenance Reward (using Laplacian distance from FormationUnified)
         
@@ -1748,6 +1816,10 @@ class FormationGateTraversal(IsaacEnv):
             is_in_height = dist_z < (self.gate_height / 2.0)
             
             drone_close_enough = is_in_width & is_in_height
+            if self.strict_gate_crossing:
+                drone_passed_x, drone_close_enough = self._check_gate_crossing(
+                    valid_envs, valid_gate_indices, valid_drone_pos
+                )
             
             # 获取当前门对应的已穿越状态（统一获取一次，避免重复）
             current_gate_passed_status = self.drone_gate_passed[
@@ -1778,9 +1850,10 @@ class FormationGateTraversal(IsaacEnv):
             gate_bypass_failure[valid_envs] = num_bypassed > 0
             
             # 将绕门的无人机也标记为"已处理"，避免后续再获得奖励或重复惩罚
-            self.drone_gate_passed[valid_envs, valid_gate_indices] = (
-                current_gate_passed_status | newly_bypassed
-            )
+            if not self.strict_gate_crossing:
+                self.drone_gate_passed[valid_envs, valid_gate_indices] = (
+                    current_gate_passed_status | newly_bypassed
+                )
             # ========================================
             
             # 每个无人机都需要同时满足两个条件才算通过：超过门 且 在门附近
@@ -1983,6 +2056,7 @@ class FormationGateTraversal(IsaacEnv):
             reward_heading +
             # Smoothness rewards
             reward_throttle_smoothness + reward_action_smoothness + reward_spin +
+            reward_actuator_limit +
             # Endpoint progress (heavily weighted)
             reward_endpoint_progress
             # 注意：不加入 formation 和 gate 相关奖励
@@ -1995,6 +2069,7 @@ class FormationGateTraversal(IsaacEnv):
             reward_heading +
             # Smoothness rewards
             reward_throttle_smoothness + reward_action_smoothness + reward_spin +
+            reward_actuator_limit +
             # Formation rewards (important)
             reward_formation + reward_size + reward_separation +
             # Endpoint progress
@@ -2009,6 +2084,7 @@ class FormationGateTraversal(IsaacEnv):
             reward_heading +
             # Smoothness rewards
             reward_throttle_smoothness + reward_action_smoothness + reward_spin +
+            reward_actuator_limit +
             # Formation rewards
             reward_formation + reward_size + reward_separation +
             # Gate traversal rewards
@@ -2096,6 +2172,12 @@ class FormationGateTraversal(IsaacEnv):
         # ===== 课程学习：终止条件根据阶段调整 =====
         # 基础终止条件（所有阶段）：碰撞、出界、终点超出
         terminated = collision_terminated | out_of_bounds | endpoint_exceeded
+        if self.strict_gate_crossing:
+            terminated = terminated | gate_bypass_failure
+            success = success & ~terminated
+            self.stats["gates_cleared"][:] = self.gates_passed.unsqueeze(-1)
+            self.stats["success"][:] = success.unsqueeze(-1)
+            self.stats["gate_bypass"][:] = gate_bypass_failure.unsqueeze(-1)
         
         # Eval mode specific termination: Stop if all drones reach the endpoint
         if self.eval:
@@ -2133,6 +2215,7 @@ class FormationGateTraversal(IsaacEnv):
         self.stats["reward_throttle_smoothness"] += reward_throttle_smoothness.unsqueeze(-1)
         self.stats["reward_action_smoothness"] += reward_action_smoothness.unsqueeze(-1)
         self.stats["reward_spin"] += reward_spin.unsqueeze(-1)
+        self.stats["reward_actuator_limit"] += reward_actuator_limit.unsqueeze(-1)
         
         # Formation reward components
         self.stats["reward_formation"] += reward_formation.unsqueeze(-1)

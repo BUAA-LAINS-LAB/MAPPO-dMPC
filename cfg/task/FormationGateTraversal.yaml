@@ -7,15 +7,14 @@ defaults:
   # - /base/randomization_base@_here_
 
 env:
-  num_envs: 1
-  max_episode_length: 1000
+  num_envs: 1024
+  max_episode_length: 100
 
 
 mpc_horizon: 10
 mpc_dt: 0.016
 
-# eval: False
-eval: True
+eval: false
 
 drone_model:
   # name: Hummingbird
@@ -87,6 +86,13 @@ reward_throttle_smoothness_weight: 5.0 # 加速度平滑性奖励
 reward_action_smoothness_weight: 0.0   # 动作一致性奖励 (降低，允许更激进动作)
 spin_reward_coeff: 6.0                 # 偏航旋转惩罚
 heading_reward_weight: 10.0              # 朝向一致性奖励
+actuator_limit_penalty_enabled: true
+actuator_thrust_min: 0.0               # Crazyflie total thrust [N]
+actuator_thrust_max: 0.4723515         # Crazyflie total thrust [N]
+actuator_rate_limit_xy: 10.0           # Body rates around x/y [rad/s]
+actuator_rate_limit_yaw: 6.0            # Body rate around z [rad/s]
+thrust_limit_penalty_weight: 60.0       # Normalized thrust-limit penalty
+rate_limit_penalty_weight: 40.0         # Normalized body-rate-limit penalty
 
 # Formation configuration
 # formation: tight_3  # Options: tight, wide, v_shape, tight_3, v_shape_3

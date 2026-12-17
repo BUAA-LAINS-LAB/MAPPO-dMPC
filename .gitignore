@@ -154,3 +154,6 @@ examples/*.mp4
 
 # sphinx docs output
 docs/html
+
+# local analysis and external benchmark scratch scripts
+experiments/

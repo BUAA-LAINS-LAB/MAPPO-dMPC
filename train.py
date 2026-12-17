@@ -49,9 +49,6 @@ def main(cfg):
 
     run = init_wandb(cfg)
     simulation_app = init_simulation_app(cfg)
-    run = init_wandb(cfg)
-    setproctitle(run.name)
-    print(OmegaConf.to_yaml(cfg))
 
     from omni_drones.envs.isaac_env import IsaacEnv
     print("Available environments:", IsaacEnv.REGISTRY.keys())
@@ -65,7 +62,16 @@ def main(cfg):
     base_env = env_class(cfg, headless=cfg.headless)
     # propagate env.num_envs into algo.num_envs so algorithms know how many envs to expect
     cfg.algo.num_envs = getattr(base_env, "num_envs", 1)
-    cfg.algo.mpc_dt = base_env.dt
+    cfg.algo.mpc_dt = base_env.mpc_dt
+    cfg.algo.mpc_horizon = base_env.mpc_horizon
+    run.config.update({
+        "algo.num_envs": cfg.algo.num_envs,
+        "algo.mpc_dt": cfg.algo.mpc_dt,
+        "algo.mpc_horizon": cfg.algo.mpc_horizon,
+    }, allow_val_change=True)
+    run.summary["training_phase"] = "running"
+    setproctitle(run.name)
+    print(OmegaConf.to_yaml(cfg))
 
     transforms = [InitTracker()]
 
@@ -377,29 +383,32 @@ def main(cfg):
     print(f"  - Avg Training:    {np.mean(training_times):.2f}s")
     print("="*80 + "\n")
 
-    logging.info(f"Final Eval at {collector._frames} steps.")
+    logging.info(f"Saving final checkpoint at {collector._frames} steps.")
     info = {"env_frames": collector._frames}
-    info.update(evaluate())
     run.log(info)
 
     try:
         ckpt_path = os.path.join(run.dir, "checkpoint_final.pt")
         torch.save(policy.state_dict(), ckpt_path)
 
-        model_artifact = wandb.Artifact(
-            f"{cfg.task.name}-{cfg.algo.name.lower()}",
-            type="model",
-            description=f"{cfg.task.name}-{cfg.algo.name.lower()}",
-            metadata=dict(cfg))
+        if cfg.get("upload_checkpoint", True):
+            model_artifact = wandb.Artifact(
+                f"{cfg.task.name}-{cfg.algo.name.lower()}",
+                type="model",
+                description=f"{cfg.task.name}-{cfg.algo.name.lower()}",
+                metadata=dict(cfg))
 
-        model_artifact.add_file(ckpt_path)
-        wandb.save(ckpt_path)
-        run.log_artifact(model_artifact)
+            model_artifact.add_file(ckpt_path)
+            wandb.save(ckpt_path)
+            run.log_artifact(model_artifact)
 
         logging.info(f"Saved checkpoint to {str(ckpt_path)}")
     except AttributeError:
         logging.warning(f"Policy {policy} does not implement `.state_dict()`")
 
+    if cfg.get("final_eval", True):
+        run.log(evaluate())
+    run.summary["training_phase"] = "completed"
     wandb.finish()
 
     simulation_app.close()

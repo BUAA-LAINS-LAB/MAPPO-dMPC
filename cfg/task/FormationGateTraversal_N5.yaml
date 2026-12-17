@@ -1,0 +1,18 @@
+defaults:
+  - FormationGateTraversal
+  - _self_
+
+# Regular pentagon with a vertex facing the gate (+X). Coordinates are in meters.
+formation:
+  - [0.360000, 0.000000, 0.0]
+  - [0.111246, 0.342380, 0.0]
+  - [-0.291246, 0.211603, 0.0]
+  - [-0.291246, -0.211603, 0.0]
+  - [0.111246, -0.342380, 0.0]
+formation_scale: 1.0
+strict_gate_crossing: true
+
+env:
+  max_episode_length: 100
+
+eval: false

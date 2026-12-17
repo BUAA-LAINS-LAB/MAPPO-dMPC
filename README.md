@@ -1,71 +1,107 @@
 # MAPPO-dMPC
 
-Official project repository for:
+Official code repository for:
 
-**MAPPO-dMPC: Efficient Differentiable Model Predictive Control-Based Multi-Agent Reinforcement Learning for Drone Swarms**
+**Efficient Flatness-Based Differentiable Predictive Control for Agile Drone Swarms via Multi-Agent Reinforcement Learning**
 
-This project provides the core implementation of a bi-level MARL + differentiable MPC framework for agile drone swarm formation and dynamic gate traversal.
+This repository provides the core implementation, task/algorithm YAML configurations, and training/evaluation scripts for **MAPPO-dMPC**, a bi-level multi-agent reinforcement learning (MARL) framework that embeds a GPU-batched, flatness-based differentiable affine linear quadratic tracking (LQT) layer inside decentralized MAPPO policies.
 
 ![System Architecture](figures/system_architecture.png)
 
-## Core idea
+## Overview
 
-MAPPO-dMPC combines:
+MAPPO-dMPC couples high-level decentralized coordination with analytical optimal control:
 
-- **Outer loop (MARL / MAPPO):** learns high-level intent by outputting optimization parameters.
-- **Inner loop (Differentiable MPC):** solves a physics-informed flatness-based LQR problem to generate smooth, dynamically feasible control actions.
-- **End-to-end training:** gradients are propagated through the differentiable control layer.
+- **Outer loop (CTDE MAPPO):** Decentralized actor networks map local observations to task-decomposed, Cholesky-parameterized symmetric positive definite (SPD) state-cost blocks (`57`-D for full SPD, `30`-D for diagonal ablation) that jointly adapt composite reference trajectories and spatially coupled tracking penalties.
+- **Inner loop (Flat-Space Affine LQT):** Exploiting quadrotor differential flatness, each agent solves a finite-horizon affine LQT problem in the `9`-D jerk-integrator space via a single GPU-batched backward Riccati recursion with reference-drift feedforward (`f_k, p_k`), followed by geometric attitude extraction and post-solve actuator clamping.
+- **End-to-end differentiation:** Exact analytical gradients propagate through the Riccati recursion with respect to `Q`, `R`, and synthesized reference trajectories `x_ref`, paired with a smooth logarithmic pre-clip actuator-limit penalty during training.
 
+## Training Efficiency Summary (RTX 4080, $2\times 10^8$ Steps)
 
-## Learning Efficiency and Scalability
+All benchmarks in Table I of the paper were timed on a single workstation (Intel Core i9-13900KF CPU, NVIDIA RTX 4080 16 GB GPU, 64 GB RAM; 64 steps per environment + 4 PPO epochs):
 
-Comparison of training efficiency across prediction horizons ($H$):
+| Horizon $H$ | MAPPO-dMPC Projected Time (h) | MAPPO-dMPC Speed (env steps/s) | Single-Env Forward Latency (s) |
+| :---: | :---: | :---: | :---: |
+| $H=2$  | **2.55** | **21,751 ± 306** | **0.0041** |
+| $H=5$  | **3.34** | **16,636 ± 155** | **0.0046** |
+| $H=10$ | **4.84** | **11,475 ± 85**  | **0.0056** |
 
-| Method | H=2 Time | H=2 Speed (FPS) | H=2 Fwd (s) | H=5 Time | H=5 Speed (FPS) | H=5 Fwd (s) | H=10 Time | H=10 Speed (FPS) | H=10 Fwd (s) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| MAPPO-MLP | -- | -- | -- | -- | -- | -- | 17.8h | 9567 | 0.0013 |
-| **MAPPO-dMPC** | **19.7h** | **8370** | **0.0043** | **20.4h** | **8221** | **0.0049** | **21.3h** | **7910** | **0.0061** |
-| MAPPo-Acados | 5d 8.2h | 1379 | 0.0028 | 15d 5.5h | 1242 | 0.0039 | 23d 0h | 876 | 0.0078 |
-| MAPPO-Theseus | 89d 18.7h | 271 | 0.1167 | 108d 16.1h | 202 | 0.1296 | 130d 11.7h | 168 | 0.1447 |
-| MAPPO-MPC.pytorch | 34d 4.5h | 501 | 0.0160 | 164d 8.4h | 104 | 0.0380 | 423d 21.7h | 45 | 0.0780 |
+At $H=10$, MAPPO-dMPC achieves **20.4×** higher end-to-end training throughput than unconstrained iterative nonlinear MPC (Acados, 98.58 h projected) and validates in 4.83 h per 200M steps (7.25 h for a completed 300M-step run).
 
-> Note: “Time” denotes projected total training time for $2 \times 10^8$ steps. “Speed” is FPS during training. “Fwd” is forward pass time.
+## Repository Structure
 
-#### Comparison with Romero et al. (T-RO 2025)
-
-Compared with the differentiable MPC + RL pipeline based on **MPC.pytorch** reported in:
-
-> Romero A, Aljalbout E, Song Y, et al. *Actor–Critic Model Predictive Control: Differentiable Optimization Meets Reinforcement Learning for Agile Flight*. IEEE Transactions on Robotics, 2025, 42: 673–692.
-
-our MAPPO-dMPC implementation is **well beyond 35× faster** in training wall-clock efficiency under the same $2 \times 10^8$-step projection:
-
-- at $H=2$: about **41.6×** faster (34d 4.5h vs 19.7h),
-- at $H=5$: about **193×** faster (164d 8.4h vs 20.4h),
-- at $H=10$: about **478×** faster (423d 21.7h vs 21.3h).
-
-
-
-
-## Workflow
-
-This repository has been slimmed to keep the main training path for:
-
-```
-python3 train.py
+```text
+MAPPO-dMPC/
+├── train.py                                      # Main MAPPO-dMPC training entry point
+├── eval.py                                       # Deterministic multi-angle evaluation script
+├── train.yaml                                    # Top-level Hydra config (budget, seed, logging)
+├── cfg/
+│   ├── algo/mpc_mappo.yaml                       # PPO hyperparameters, SPD & LQT solver flags
+│   ├── base/{env_base.yaml, sim_base.yaml}       # Shared Isaac Sim / OmniDrones settings
+│   └── task/
+│       ├── FormationGateTraversal.yaml           # N=3 V-formation single swinging gate
+│       ├── FormationGateTraversal_N5.yaml        # N=5 regular pentagon single swinging gate
+│       └── FormationGateTraversal_N3_DoubleGate.yaml  # N=3 sequential dual swinging gates
+└── omni_drones/
+    ├── envs/formation_gate_traversal.py          # Swinging-gate swarm environment & actuator penalty
+    └── learning/
+        ├── mpc_mappo.py                          # CTDE MAPPO + Cholesky-SPD actor & critic
+        └── mpc_components/
+            ├── Mpc.py                            # Analytical affine LQT Riccati layer
+            ├── diff_flatness.py                  # Flatness thrust & SO(3) attitude mapping
+            └── observation_utils.py              # Multi-objective reference synthesis
 ```
 
+## Requirements
 
+- NVIDIA Isaac Sim 4.0 + OmniDrones environment (Python 3.10, PyTorch with CUDA)
+- Install this package in editable mode inside your Isaac Sim / OmniDrones Python environment:
 
-## Notes
+```bash
+pip install -e .
+```
 
-- The project is intended to be run on Linux with NVIDIA Isaac Sim compatible setup.
-- Training logs are redirected to `scripts/logs/`.
-- This is a focused research codebase for the MAPPO-dMPC pipeline
+## Reproduction Commands
 
-## Citation
+### 1. Training
 
-Coming soon.
+Nominal $N=3$ V-formation single swinging gate ($H=10$, 200M frames, 1,024 parallel envs, seed `0`):
 
-## License
+```bash
+python3 train.py task=FormationGateTraversal algo=mpc_mappo seed=0
+```
 
-This project is distributed under the license specified in `LICENSE`.
+Expanded swarm and multi-gate scenarios:
+
+```bash
+# N=5 regular pentagon formation
+python3 train.py task=FormationGateTraversal_N5 algo=mpc_mappo seed=0
+
+# N=3 sequential dual swinging gates
+python3 train.py task=FormationGateTraversal_N3_DoubleGate algo=mpc_mappo seed=0
+```
+
+Ablation variants:
+
+```bash
+# Diagonal positive-definite weights without off-diagonal couplings (w/o SPD)
+python3 train.py algo.use_spd_weights=false seed=0
+
+# 57-D cost-parameter sampling without LQT backpropagation (No-LQR-Grad)
+python3 train.py algo.sample_mpc_parameters=true algo.aux_loss_weight=0.0 seed=0
+```
+
+### 2. Deterministic Evaluation
+
+Evaluate a trained checkpoint across the 60-episode multi-angle suite (`[-1 (random), 90, 60, 45, 30, 15]` degrees, 10 episodes each):
+
+```bash
+python3 eval.py \
+  task=FormationGateTraversal \
+  algo=mpc_mappo \
+  checkpoint_path=/path/to/checkpoint_final.pt \
+  seed=0 \
+  eval_output_csv=outputs/eval_metrics.csv
+```
+
+To evaluate the $N=5$ or dual-gate checkpoints, pass `task=FormationGateTraversal_N5` or `task=FormationGateTraversal_N3_DoubleGate` accordingly.
