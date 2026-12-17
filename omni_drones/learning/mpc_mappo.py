@@ -346,11 +346,20 @@ class MultiAgentMPCACTLayer(nn.Module):
     支持方案一：SPD流形权重学习
     """
 
-    def __init__(self, num_agents: int, shared: bool, use_spd_weights: bool = True, **mpc_kwargs):
+    def __init__(
+        self,
+        num_agents: int,
+        shared: bool,
+        use_spd_weights: bool = True,
+        sample_mpc_parameters: bool = False,
+        mpc_parameter_std: float = 0.1,
+        **mpc_kwargs,
+    ):
         super().__init__()
         self.num_agents = num_agents
         self.shared = shared
         self.use_spd_weights = use_spd_weights
+        self.sample_mpc_parameters = sample_mpc_parameters
         
         # 将SPD配置传递给子层
         mpc_kwargs['use_spd_weights'] = use_spd_weights
@@ -368,29 +377,50 @@ class MultiAgentMPCACTLayer(nn.Module):
                     layer_kwargs["codegen_suffix"] = f"agent{i}"
                 self.layers.append(MPCACTLayer(**layer_kwargs))
 
-    def forward(self, observation: TensorDict) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if sample_mpc_parameters:
+            layers = (self.shared_layer,) if shared else self.layers
+            for layer in layers:
+                layer.actor_std = nn.Parameter(
+                    torch.full((layer.decision_var_dim,), mpc_parameter_std).log()
+                )
+
+    def forward(
+        self, observation: TensorDict,
+    ) -> Union[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, ...]]:
+        raw_parameters = []
+        scales = []
+        for i in range(self.num_agents):
+            layer = self.shared_layer if self.shared else self.layers[i]
+            obs_flat = layer._flatten_structured_obs(observation[:, i])
+            raw_parameters.append(layer.q_r_net(obs_flat))
+            scales.append(layer.actor_std.exp().expand(observation.shape[0], -1))
+        raw_z = torch.stack(raw_parameters, dim=1)
+        scale = torch.stack(scales, dim=1)
+        if self.sample_mpc_parameters:
+            return raw_z, scale
+
+        action, z, prediction = self.solve(observation, raw_z)
+        return action, scale, z, prediction
+
+    def solve(
+        self, observation: TensorDict, raw_parameters: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Map raw per-agent cost parameters to batched controls and trajectories."""
         # observation shape: [Batch, Num_Agents, ...]
         batch_size = observation.shape[0]
         
-        # === 1. 神经网络推理 (获取 MPC 参数 z 和 初始状态 quad_s0) ===
+        # === 1. MPC 参数和初始状态 ===
         zs = []
         quad_s0s = []
         obs_flats = []  # 用于 MPC 内部可能需要的完整观测
         spd_params_list = []  # 方案一：保存SPD参数
         
-        # 这一步必须循环，因为每个 layer 的神经网络权重不同
         for i in range(self.num_agents):
             agent_obs = observation[:, i]
             layer = self.shared_layer if self.shared else self.layers[i]
             
-            # 1.1 展平观测
-            obs_flat = layer._flatten_structured_obs(agent_obs)
-            
-            # 1.2 提取物理状态
             quad_s0 = layer._extract_quad_state(agent_obs)
-            
-            # 1.3 神经网络前向传播 (得到 MPC 权重 z)
-            raw_z = layer.q_r_net(obs_flat)
+            raw_z = raw_parameters[:, i]
             
             if self.use_spd_weights:
                 # 方案一：SPD模式
@@ -430,7 +460,7 @@ class MultiAgentMPCACTLayer(nn.Module):
             z_stack, 
             quad_s0_stack, 
             obs_stack, 
-            is_training=self.training,
+            is_training=self.training and not self.sample_mpc_parameters,
             spd_params=spd_params_stack
         )
         
@@ -448,18 +478,10 @@ class MultiAgentMPCACTLayer(nn.Module):
         # Output [B, N, H, D] to be compatible with TensorDict
         x_pred = x_pred.permute(2, 1, 0, 3)
 
-        # === 5. 补充 Action Std (每个 Agent 有独立的 std 参数) ===
-        action_stds = []
-        for i in range(self.num_agents):
-            layer = self.shared_layer if self.shared else self.layers[i]
-            std = torch.exp(layer.actor_std).expand(batch_size, -1)
-            action_stds.append(std)
-        action_std = torch.stack(action_stds, dim=1)
-
         # z 也需要还原形状
         z = z_stack.view(self.num_agents, batch_size, -1).transpose(0, 1)
 
-        return action_mean, action_std, z, x_pred
+        return action_mean, z, x_pred
 
 
 def init_(module):
@@ -522,6 +544,17 @@ class MPCMAPPO():
         
         # 方案一：是否使用SPD权重
         self.use_spd_weights = cfg.get("use_spd_weights", True)
+        self.sample_mpc_parameters = cfg.get("sample_mpc_parameters", False)
+        self.policy_action_key = (
+            "sampled_mpc_parameters" if self.sample_mpc_parameters else ("agents", "action")
+        )
+        parameter_std = float(cfg.get("mpc_parameter_std", 0.1))
+        if self.sample_mpc_parameters:
+            if not 0.0 < parameter_std < float("inf"):
+                raise ValueError("mpc_parameter_std must be finite and positive")
+            if self.aux_loss_weight != 0 or self.hjb_loss_weight != 0:
+                raise ValueError("Parameter-space PPO requires aux_loss_weight=0 and hjb_loss_weight=0")
+        self.mpc_parameter_std = parameter_std
         # 方案二：是否使用轨迹条件Critic
         self.use_trajectory_conditioned_critic = cfg.get("use_trajectory_conditioned_critic", True)
         
@@ -701,10 +734,12 @@ class MPCMAPPO():
         else:
             print(f"not sharing actor parameters, creating {self.num_agents} MPCACTLayer instances")
 
-        mpc_actor_layer = MultiAgentMPCACTLayer(
+        self.mpc_actor_layer = MultiAgentMPCACTLayer(
             num_agents=self.num_agents,
             shared=share_actor,
             use_spd_weights=self.use_spd_weights,  # 方案一配置
+            sample_mpc_parameters=self.sample_mpc_parameters,
+            mpc_parameter_std=self.mpc_parameter_std,
             observation_spec=agent_obs_spec,
             action_dim=self.action_dim,
             hidden_dim=256,
@@ -716,10 +751,13 @@ class MPCMAPPO():
         )
 
         # 将MPC Actor包装为TensorDictModule
+        out_keys = ["loc", "scale"]
+        if not self.sample_mpc_parameters:
+            out_keys.extend(["z", ("agents", "info", "predicted_trajectory")])
         actor_module = TensorDictModule(
-            mpc_actor_layer,
+            self.mpc_actor_layer,
             in_keys=[("agents", "observation")],
-            out_keys=["loc", "scale", "z", ("agents", "info", "predicted_trajectory")]
+            out_keys=out_keys,
         ).to(self.device)
 
         # 使用完整fake_input初始化Lazy层
@@ -732,7 +770,7 @@ class MPCMAPPO():
         self.actor = ProbabilisticActor(
             module=actor_module,  # type: ignore
             in_keys=["loc", "scale"],
-            out_keys=[("agents", "action")],
+            out_keys=[self.policy_action_key],
             distribution_class=IndependentNormal,
             return_log_prob=True
         ).to(self.device)
@@ -1115,6 +1153,13 @@ class MPCMAPPO():
             # print("tensordict before actor:", tensordict)
             # 执行actor前向传播（MPC计算在此处进行，无梯度）
             tensordict.update(self.actor(tensordict))
+            if self.sample_mpc_parameters:
+                action, z, prediction = self.mpc_actor_layer.solve(
+                    tensordict[("agents", "observation")], tensordict[self.policy_action_key]
+                )
+                tensordict.set(("agents", "action"), action)
+                tensordict.set("z", z)
+                tensordict.set(("agents", "info", "predicted_trajectory"), prediction)
             # print("tensordict after actor:", tensordict)
             t1 = time.perf_counter()
             inference_time = t1 - t0
@@ -1194,7 +1239,7 @@ class MPCMAPPO():
         """
         
         dist = self.actor.get_dist(tensordict)
-        log_probs = dist.log_prob(tensordict[("agents", "action")])
+        log_probs = dist.log_prob(tensordict[self.policy_action_key])
         entropy = dist.entropy().mean()
 
         adv = tensordict["adv"]
@@ -1202,11 +1247,66 @@ class MPCMAPPO():
         surr1 = adv * ratio
         surr2 = adv * ratio.clamp(1.-self.clip_param, 1.+self.clip_param)
         policy_loss = - torch.mean(torch.min(surr1, surr2)) * self.action_dim
-        entropy_loss = - self.entropy_coef * entropy
+        # Match the entropy bonus per coordinate across the two policy spaces.
+        entropy_scale = self.action_dim / dist.event_shape.numel()
+        entropy_loss = -self.entropy_coef * entropy * entropy_scale
 
         b_values = tensordict["state_value"]
         b_returns = tensordict["ret"]
         
+        if self.sample_mpc_parameters:
+            aux_loss = b_values.new_zeros(())
+            hjb_loss = b_values.new_zeros(())
+        else:
+            aux_loss, hjb_loss = self._consistency_losses(tensordict)
+
+        # 计算 Full Batch 的 Value (用于 PPO Update)
+        values = self.critic(tensordict)["state_value"]
+
+        values_clipped = b_values + (values - b_values).clamp(
+            -self.clip_param, self.clip_param
+        )
+        value_loss_clipped = self.critic_loss_fn(b_returns, values_clipped)
+        value_loss_original = self.critic_loss_fn(b_returns, values)
+        value_loss = torch.max(value_loss_original, value_loss_clipped)
+
+        policy_loss = self.policy_loss_weight * policy_loss
+        value_loss = self.value_loss_weight * value_loss
+        aux_loss = self.aux_loss_weight * aux_loss
+        hjb_loss = self.hjb_loss_weight * hjb_loss
+
+        loss = (
+            policy_loss
+            + value_loss
+            + entropy_loss
+            + aux_loss
+            + hjb_loss
+        )
+        self.actor_opt.zero_grad()
+        self.critic_opt.zero_grad()
+        loss.backward()
+        actor_grad_norm = nn.utils.clip_grad.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
+        critic_grad_norm = nn.utils.clip_grad.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
+        self.actor_opt.step()
+        self.critic_opt.step()
+        explained_var = 1 - F.mse_loss(values, b_returns) / b_returns.var()
+
+        return {
+            "policy_loss": policy_loss,
+            "value_loss": value_loss,
+            "entropy": entropy,
+            "aux_loss": aux_loss,
+            "hjb_loss": hjb_loss,
+            "total_loss": loss,
+            "actor_grad_norm": actor_grad_norm,
+            "critic_grad_norm": critic_grad_norm,
+            "explained_var": explained_var,
+            # 方案三：监控cost_scale的学习进度
+            # "cost_scale": torch.exp(self.log_cost_scale).item()
+        }
+
+    def _consistency_losses(self, tensordict: TensorDict):
+        """Evaluate the differentiable policy's optional consistency objectives."""
         # === 优化点 1: 合并 Critic 计算 (部分合并) ===
         # 我们需要计算 Value Loss (Full Batch) 和 Aux Loss (Subset Batch)
         
@@ -1246,16 +1346,6 @@ class MPCMAPPO():
         # TCC模式：传入x_pred_subset作为轨迹条件
         critic_output_subset = self.critic.module(critic_input, x_pred_subset)
         
-        # 计算 Full Batch 的 Value (用于 PPO Update)
-        values = self.critic(tensordict)["state_value"]
-        
-        values_clipped = b_values + (values - b_values).clamp(
-            -self.clip_param, self.clip_param
-        )
-        value_loss_clipped = self.critic_loss_fn(b_returns, values_clipped)
-        value_loss_original = self.critic_loss_fn(b_returns, values)
-        value_loss = torch.max(value_loss_original, value_loss_clipped)
-
         # === 辅助 Loss: Hessian Matching (优化版) ===
         aux_loss = torch.tensor(0.0, device=self.device)
         
@@ -1318,41 +1408,8 @@ class MPCMAPPO():
                 action_subset
             )
 
-        policy_loss = self.policy_loss_weight * policy_loss
-        value_loss = self.value_loss_weight * value_loss
-        aux_loss = self.aux_loss_weight * aux_loss
-        hjb_loss = self.hjb_loss_weight * hjb_loss 
+        return aux_loss, hjb_loss
 
-        loss = (
-            policy_loss
-            + value_loss
-            + entropy_loss
-            + aux_loss
-            + hjb_loss
-        )
-        self.actor_opt.zero_grad()
-        self.critic_opt.zero_grad()
-        loss.backward()
-        actor_grad_norm = nn.utils.clip_grad.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
-        critic_grad_norm = nn.utils.clip_grad.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
-        self.actor_opt.step()
-        self.critic_opt.step()
-        explained_var = 1 - F.mse_loss(values, b_returns) / b_returns.var()
-        
-        return {
-            "policy_loss": policy_loss,
-            "value_loss": value_loss,
-            "entropy": entropy,
-            "aux_loss": aux_loss,
-            "hjb_loss": hjb_loss,
-            "total_loss": loss,
-            "actor_grad_norm": actor_grad_norm,
-            "critic_grad_norm": critic_grad_norm,
-            "explained_var": explained_var,
-            # 方案三：监控cost_scale的学习进度
-            # "cost_scale": torch.exp(self.log_cost_scale).item()
-        }
-    
     def _compute_hjb_loss(self, obs_central, x_pred, z, action) -> torch.Tensor:
         """
         方案三核心：计算哈密顿一致性约束 Loss

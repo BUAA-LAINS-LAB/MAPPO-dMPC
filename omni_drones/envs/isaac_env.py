@@ -270,6 +270,12 @@ class IsaacEnv(EnvBase):
         self._post_sim_step(tensordict)
         self.progress_buf += 1
         tensordict = TensorDict({}, self.batch_size, device=self.device)
+        # Gate traversal can change the selected gate in the next observation.
+        if getattr(self, "strict_gate_crossing", False):
+            reward_and_done = self._compute_reward_and_done()
+            tensordict.update(self._compute_state_and_obs())
+            tensordict.update(reward_and_done)
+            return tensordict
         tensordict.update(self._compute_state_and_obs())
         tensordict.update(self._compute_reward_and_done())
         return tensordict

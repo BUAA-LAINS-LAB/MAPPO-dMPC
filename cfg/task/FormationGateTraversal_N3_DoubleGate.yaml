@@ -1,0 +1,14 @@
+defaults:
+  - FormationGateTraversal
+  - _self_
+
+# The inherited course places the gates at x=-2 m and x=2 m.
+gate_count: 2
+policy_search_mpc:
+  num_gates: 2
+strict_gate_crossing: true
+
+env:
+  max_episode_length: 200
+
+eval: false
