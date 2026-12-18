@@ -290,14 +290,15 @@ class FlatnessMPCSolver(nn.Module):
         t_vec = self.mass * (acc_des + g_vec)
         
         # 2. 计算总推力 (标量)
-        thrust = torch.norm(t_vec, dim=1, keepdim=True) # [B, 1]
+        thrust_raw = torch.norm(t_vec, dim=1, keepdim=True)
+        thrust = thrust_raw # [B, 1]
         
         # Clamp thrust
         thrust = torch.clamp(thrust, self.thrust_min, self.thrust_max)
         
         # 3. 计算目标姿态 (旋转矩阵 -> 四元数)
         # 机体 Z 轴 (z_b) 应与推力向量方向一致
-        z_b = t_vec / (thrust + 1e-6)
+        z_b = t_vec / (thrust_raw + 1e-6)
         
         # 构建参考向量 (基于 yaw_target)
         # x_c = [cos(psi), sin(psi), 0]
@@ -325,30 +326,28 @@ class FlatnessMPCSolver(nn.Module):
         return thrust, quat
 
     def rotation_matrix_to_quaternion(self, R):
-        """
-        将旋转矩阵转换为四元数 [w, x, y, z]
-        R: [B, 3, 3]
-        """
-        batch_size = R.shape[0]
-        
-        trace = R[:, 0, 0] + R[:, 1, 1] + R[:, 2, 2]
-        q = torch.zeros(batch_size, 4, device=R.device)
-        
-        # Case 1: Trace > 0
-        mask_pos = trace > 0
-        if mask_pos.any():
-            S = torch.sqrt(trace[mask_pos] + 1.0) * 2
-            q[mask_pos, 0] = 0.25 * S
-            q[mask_pos, 1] = (R[mask_pos, 2, 1] - R[mask_pos, 1, 2]) / S
-            q[mask_pos, 2] = (R[mask_pos, 0, 2] - R[mask_pos, 2, 0]) / S
-            q[mask_pos, 3] = (R[mask_pos, 1, 0] - R[mask_pos, 0, 1]) / S
-            
-        # Case 2: Trace <= 0 (Simplified fallback)
-        mask_neg = ~mask_pos
-        if mask_neg.any():
-             # Just identity for now to avoid complexity in this snippet
-             q[mask_neg, 0] = 1.0
-        
-        # 归一化
-        q = q / (torch.norm(q, dim=1, keepdim=True) + 1e-6)
-        return q
+        """Scalar-first matrix-to-quaternion conversion with all diagonal branches."""
+        q = R.new_zeros((len(R), 4))
+        trace = R.diagonal(dim1=-2, dim2=-1).sum(-1)
+        positive = trace > 0
+        if positive.any():
+            m = R[positive]
+            s = 2 * (trace[positive] + 1).clamp_min(0).sqrt()
+            q[positive] = torch.stack((s / 4, (m[:, 2, 1]-m[:, 1, 2])/s,
+                                       (m[:, 0, 2]-m[:, 2, 0])/s,
+                                       (m[:, 1, 0]-m[:, 0, 1])/s), -1)
+        largest = R.diagonal(dim1=-2, dim2=-1).argmax(-1)
+        for i in range(3):
+            mask = ~positive & (largest == i)
+            if not mask.any():
+                continue
+            j, k = (i + 1) % 3, (i + 2) % 3
+            m = R[mask]
+            s = 2 * (1 + m[:, i, i] - m[:, j, j] - m[:, k, k]).clamp_min(0).sqrt()
+            values = R.new_zeros((len(m), 4))
+            values[:, 0] = (m[:, k, j] - m[:, j, k]) / s
+            values[:, i + 1] = s / 4
+            values[:, j + 1] = (m[:, i, j] + m[:, j, i]) / s
+            values[:, k + 1] = (m[:, i, k] + m[:, k, i]) / s
+            q[mask] = values
+        return q / q.norm(dim=-1, keepdim=True).clamp_min(1e-12)
